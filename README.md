@@ -21,44 +21,47 @@ when converting a normal `.PNG` or `.JPG` to `.RAW` to be read by the microcontr
 
 Therefore, made this not so handsome Python program to convert the pictures automatically in matter of seconds.
 
-The program is tested on `MacOs`, `Windows`, and `Linux` were the Windows version has some issues when
-converting dithered picture to a `.RAW` file.  
+Everything runs in Python with [Pillow](https://python-pillow.org/): resizing, Floyd-Steinberg
+dithering to the 7 display colours and writing the `.RAW` file. ImageMagick and GCC are no longer
+needed, and it works the same on `MacOs`, `Windows` and `Linux`. The `.RAW` output is byte-for-byte
+identical to what CNLohr's `converter.c` produces.
 
 | Maps        | Usage           |
 | ------------- |:-------------:|
-| Input      | Put here the Pictures you want to be converted | 
-| PNG    | Converted dithered pictures output   |
-| PNG/undithered | size matched pictures, debug      |
-| SDcard | `.RAW` files to be placed onto an SD-card|
+| input      | Put here the pictures you want to be converted |
+| png    | Dithered previews of what the display will show   |
+| png/undithered | Resized pictures, for debugging      |
+| sdcard | `.RAW` files to be placed onto an SD-card|
 
-## Setup: 
-#### Install Python libraries
+## Setup
+Python 3.7 or newer.
 ```
-pip install pillow tqdm
-``` 
-
-#### Install *ImageMagick*
-| Platform        | How-to           |
-| ------------- |:-------------:|
-| Windows | [ImageMagick Website](https://imagemagick.org/script/download.php "ImageMagick")|
-| Linux | ```sudo apt install imagemagick ``` |
-| MacOs |  ```brew install imagemagick ``` |
-
-* When using MacOs, `Homebrew` should be installed by:
+pip install -r requirements.txt
 ```
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+
+## Usage
+Put your pictures (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tif`) in `input/` and run:
 ```
-**Additional information:**
-The script is looking if ImageMagick is installed on Linux & MacOs, and will install it if necassary.  
-It is not necassary to install `ImageMagick` before using the script. It should be installed manually if the script is failing to install it.
+python Photo_converter.py
+```
+The `.RAW` files appear in `sdcard/`.
 
-## Additional software:
-**`GCC`** must be installed to make `.RAW` files. 
-### Windows :
-* Install MingW by following this [YouTube video](https://www.youtube.com/watch?v=sXW2VLrQ3Bs "Installing GCC on Windows")
+Options:
 
-**The Python script is looking if GCC is installed and will for Linux & MacOs automatically install it if not installed yet.**
+| Option | Effect |
+| ------------- | ------------- |
+| `--mode fill` | Fill the whole screen and crop the edges (default `fit`: whole picture with borders) |
+| `--background black` | Border colour for `fit` mode, a name or `#rrggbb` (default white) |
+| `--rotate 90` | The frame hangs turned 90° clockwise (portrait). Also `180` and `270` |
+| `--no-dither` | Use the nearest colour instead of dithering |
+| `-i`, `-o`, `-p` | Other input, output (`.RAW`) and preview folders |
+| `--no-preview` | Do not write the PNG previews |
 
+Run `python Photo_converter.py --help` for the full list.
+
+#### `converter.c` (optional)
+The original C converter is still included. Build it with `make` and run
+`./converter picture.png picture.RAW` on a 600 pixel wide, already dithered PNG.
 
 ## SD-card formatting
 
