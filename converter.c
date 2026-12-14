@@ -1,5 +1,6 @@
 #include <stdio.h>
-#include <math.h>
+#include <stdint.h>
+#include <string.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -20,7 +21,7 @@ int depalette( uint8_t * color )
 	int p;
 	int mindiff = 100000000;
 	int bestc = 0;
-	for( p = 0; p < sizeof(palette)/3; p++ )
+	for( p = 0; p < (int)(sizeof(palette)/3); p++ )
 	{
 		int diffr = ((int)color[0]) - ((int)palette[p*3+0]);
 		int diffg = ((int)color[1]) - ((int)palette[p*3+1]);
@@ -63,6 +64,12 @@ int main( int argc, char ** argv )
 
 	int i, j;
 	FILE * fout = fopen( argv[2], "wb" );
+	if( !fout )
+	{
+		fprintf( stderr, "Error: Can't open output file.\n" );
+		stbi_image_free( data );
+		return -3;
+	}
 
 	int margin = 448 - y;
 	uint8_t line[600/2];
@@ -100,7 +107,9 @@ int main( int argc, char ** argv )
 	{
 		fwrite( line, 600/2, 1, fout );
 	}
+	fclose( fout );
 	stbi_image_free(data);
+	return 0;
 }
 
 

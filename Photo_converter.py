@@ -1,10 +1,21 @@
-'''
-This software (or any portion thereof that is not already copywritten by another
-party may be licensed under the NewBSD or MIT licenses, preferring the MIT license.
+"""
+Waveshare 5.65 inch 7-colour E-paper image converter.
 
-MIT License         
+Converts ordinary pictures (JPG, PNG, ...) into the 4-bit-per-pixel ``.RAW``
+format read by the microcontroller, in three steps:
 
-Copyright (c) 2021  /'{$}'\ OscarPeters
+    1. resize the picture to 600 x 448 (letterboxed or cropped)
+    2. dither it to the 7 colours the display can show (Floyd-Steinberg)
+    3. pack two pixels per byte and write a ``.RAW`` file
+
+Everything is done in Python with Pillow: ImageMagick and GCC are no longer
+needed. The output is byte-for-byte what ``converter.c`` (by CNLohr) writes.
+
+Inspired by the work of CNLohr.
+
+MIT License
+
+Copyright (c) 2021  /'{$}'\\ OscarPeters
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -23,203 +34,191 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from PIL import Image, ImageColor, ImageOps
+
+try:
+    from tqdm import tqdm
+except ImportError:  # tqdm is optional: only used for the progress bar
+    tqdm = None
+
+# Display resolution (landscape, as the panel expects the data).
+DISPLAY_WIDTH = 600
+DISPLAY_HEIGHT = 448
+
+# The 7 colours of the panel; the list index is the 4-bit value in the .RAW file.
+# (Value 7, "clean", is not a real colour and is never used.)
+PALETTE = [
+    (0, 0, 0),        # 0 black
+    (255, 255, 255),  # 1 white
+    (67, 138, 28),    # 2 green
+    (100, 64, 255),   # 3 blue
+    (191, 0, 0),      # 4 red
+    (255, 243, 56),   # 5 yellow
+    (232, 126, 0),    # 6 orange
+]
+
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
+
+BASE_DIR = Path(__file__).resolve().parent
 
 
-    -----Inspired by the work of CNlohr-----
-        
-        Follow the instructions on GitHub    
-
-        The images must be one of the below:
-            - Jpeg
-            - JPG
-            - PNG
-        
-'''
-import os
-import subprocess
-import platform
-from shutil import which
-from PIL import Image, ImageOps
-from tqdm import tqdm
+def _palette_image() -> Image.Image:
+    """A 'P' mode image holding the display palette, for Image.quantize."""
+    flat = [channel for colour in PALETTE for channel in colour]
+    # Pad to 256 entries by repeating black, so padding can never be picked
+    # over a real entry (ties go to the lowest index).
+    flat += list(PALETTE[0]) * (256 - len(PALETTE))
+    pal = Image.new("P", (1, 1))
+    pal.putpalette(flat)
+    return pal
 
 
-'''
+def fit_to_display(img: Image.Image, mode: str, background: tuple[int, int, int],
+                   rotate: int) -> Image.Image:
+    """Resize ``img`` to the display, in the orientation the user will see it.
 
-User modifications change acordingly below
+    For ``rotate`` 90 or 270 the frame is portrait, so the canvas is 448 x 600.
+    """
+    img = ImageOps.exif_transpose(img)
+    if img.mode != "RGB":
+        # Flatten transparency onto the background colour.
+        rgba = img.convert("RGBA")
+        flat = Image.new("RGB", rgba.size, background)
+        flat.paste(rgba, mask=rgba.getchannel("A"))
+        img = flat
 
-'''
-# Waveshare size (5.65 inch)
-size = (600, 448)  # panorama view
-# size = (448, 600) # stand-up view
+    size = (DISPLAY_WIDTH, DISPLAY_HEIGHT)
+    if rotate in (90, 270):
+        size = (DISPLAY_HEIGHT, DISPLAY_WIDTH)
 
-# Makes a White background, change accordingly (r,g,b,a)
-background = Image.new('RGBA', size, (255, 255, 255, 255))
-# Makes a Black background
-# background = Image.new('RGBA', size, (0, 0, 0, 255))
+    if mode == "fill":
+        return ImageOps.fit(img, size, Image.Resampling.LANCZOS)
 
-# Automatic path information
-file = (os.path.dirname(os.path.realpath(__file__)))
-if platform.system() == 'Darwin' or 'Linux':
-    # Linux & MacOs #
-    pathh = file + '/input/'
-    png_path = file + '/png/'
-    png_path_undithered = file + '/png/undithered/'
-    converter_path = file
-    final_path = file + '/sdcard/'
-
-if platform.system() == 'Windows':
-    # Windows #
-    pathh = os.path.join(file, 'input', "")
-    png_path = os.path.join(file, 'png', "")
-    png_path_undithered = os.path.join(file, 'png', 'undithered', "")
-    converter_path = r'(file)'
-    final_path = os.path.join(file, 'sdcard', "")
- 
-# Initializes if the program can run properly
-def init():
-    # Checks system runnning program on, checks if GCC is installed, if not installs it        
-    if platform.system() == 'Windows':
-        if (which('gcc') is None):
-            # For Windows the user has to install GCC manually, if not found raises an error
-            raise TypeError(
-                'GCC is not installed yet. Please follow the instructions on Github')
-        else:
-            subprocess.call(
-                f'cd {file} | gcc -o .\converter.exe .\converter.c', shell=True)
-
-    if platform.system() == 'Linux':
-        if (which('magick') is None):
-            print('Installing ImageMagick, this may take a while')
-            subprocess.call('git clone https://github.com/ImageMagick/ImageMagick.git ImageMagick-7.1.0', shell=True)
-            subprocess.run(['sh', 'ImageMagick-7.1.0/configure'])
-            subprocess.call('sudo ldconfig /usr/local/lib', shell=True)
-        if (which('gcc') is None):
-            print('Installing GCC')
-            subprocess.call(
-                    f'sudo apt install build-essential manpages-dev -y', shell=True)
-            subprocess.call(f'cd {file} | make ', shell=True)
-
-    if platform.system() == 'Darwin':
-        if (which('magick') is None):
-            print('Installing ImageMagick')
-            subprocess.call('brew install imagemagick', shell=True)
-        if (which('gcc') is None):
-            print('Installing GCC')
-            subprocess.call(
-                    f'brew install gcc && xcode-select --install', shell=True)
-            subprocess.call(f'cd {file} | make ', shell=True)
-        
-        ## TODO: automatic see if executable is there or not and act on it.
-        else:
-            subprocess.call(f'cd {file} | make', shell=True)
-
-    # Not yet tested
-    subprocess.call('pip install pillow tqdm',shell=True)
-
-def Pillow():
-    background.save('background.png', 'PNG')
-
-    # Counter for photo counter
-    i = 0
-
-    for photo in os.listdir(pathh):
-        if photo.endswith('.JPG') or photo.endswith('.jpeg') or photo.endswith('.jpg') or photo.endswith('.png'):
-            i += 1
-
-    # Bar graph
-    t = tqdm(desc="First stage converter", total=i,
-             unit=" Images", disable=not True, smoothing=0.1, colour='#800000')
-
-    # Making 5.65 inch pictures from within the INPUT map
-    for photo in os.listdir(pathh):
-        # converts only files ending with .jpg, .jpeg & .png
-        if photo.endswith('.JPG') or photo.endswith('.JPEG') or photo.endswith('.jpeg') or photo.endswith('.jpg') or photo.endswith('.png'):
-
-            # Open Photo to be converted and don't change the orientation, and change the size accordingly
-            img = Image.open(f'{pathh}{photo}').convert('RGBA')
-            img = ImageOps.exif_transpose(img)
-            img.thumbnail(size, Image.LANCZOS)
-
-            # Finding the middle of the photo to paste it in
-            img_w, img_h = img.size
-
-            # Achtergrond
-            bg = Image.open('background.png')
-            bg_w, bg_h = bg.size
-            offset = (((bg_w - img_w) // 2), ((bg_h - img_h) // 2))
-            bg.paste(img, offset)
-
-            bg.convert('RGB').save(f'{png_path_undithered}{photo}.png', "PNG")
-            t.update()
-            # Uncomment to look at the output of the resized PNG pictures
-            # bg.show()
-        if (photo.endswith('.JPG') or photo.endswith('.JPEG') or photo.endswith('.jpeg') or photo.endswith('.jpg') or photo.endswith('.png')) is None:
-            raise NameError(
-                f'No pictures which end with either .png, .jpg or .jpeg\nError due to: {photo}')
-        
-            
-    print(f'\nThere have been {i} photos converted\n')
+    img = ImageOps.contain(img, size, Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", size, background)
+    canvas.paste(img, ((size[0] - img.width) // 2, (size[1] - img.height) // 2))
+    return canvas
 
 
-# Dithering by Floyd-Steinberg algorithm
-def FloydSteinberg(old_path, new_path):
-    print(old_path)
-  # makes the color palette E-ink
-    subprocess.call(f'convert  \
-      -size 50x50              \
-      xc:"rgb(0,0,0)"          \
-      xc:"rgb(255,255,255)"    \
-      xc:"rgb(67,138,258)"     \
-      xc:"rgb(100,64,255)"     \
-      xc:"rgb(191,0,0)"        \
-      xc:"rgb(255,243,56)"     \
-      xc:"rgb(232,126,0)"      \
-      xc:"rgb(194,164,244)"    \
-      +append                  \
-      {old_path}palette.gif', shell=True)
-    print('\nWaveshare 5.65 inch 7-color palette made')
-
-    for photo in os.listdir(old_path):
-        if photo.endswith('.png'):
-            subprocess.call(
-                f'convert {old_path}{photo} -dither FloydSteinberg -define "dither:diffusion-amount=100%" -remap {old_path}palette.gif {new_path}{photo}', shell=True)
-
-        '''
-        if Floyd-Steinberg doesn't look that great, you could try it with Riemersma dithering:
-             subprocess.call(f'convert {old_path}{photo} -dither Riemersma -remap {old_path}palette.gif {new_path}{photo}', shell=True)
-        '''
-    print("\nPhotos converted to Dithered photos\n")
+def dither(img: Image.Image, use_dither: bool = True) -> Image.Image:
+    """Map an RGB image to the display palette ('P' mode, indices 0..6)."""
+    method = Image.Dither.FLOYDSTEINBERG if use_dither else Image.Dither.NONE
+    return img.quantize(palette=_palette_image(), dither=method)
 
 
-def Converter(converter_path, final_path, png_path):
-    if platform.system() == 'Windows':
-        for photo in os.listdir(png_path):
-            if photo.endswith('.png'):
-                # problem with using converter program with arguments automaticly
-                subprocess.call(
-                    f'cd {file} | .\converter {png_path}{photo} {final_path}{photo}.RAW', shell=True)
-        for photo in os.listdir(final_path):
-            if not photo.endswith('.RAW'):
-                subprocess.call(f'del {final_path}{photo}', shell=True)
-                print('Deleted unnecassary files in SD-card map')
+def to_raw(indexed: Image.Image, rotate: int = 0) -> bytes:
+    """Pack a 600 x 448 palette image into the panel's .RAW format.
 
-    elif platform.system() == 'Darwin' or 'Linux':
-        # Looking into the PNG map and converts these pictures to .RAW file by using the converter program from CNlohr
-        for photo in os.listdir(png_path):
-            if photo.endswith('.png'):
-                subprocess.call(
-                    f'cd {converter_path} && ./converter {png_path}{photo} {final_path}{photo}.RAW', shell=True)
-        for photo in os.listdir(final_path):
-            if not photo.endswith('.RAW'):
-                subprocess.call(f'rm {final_path}{photo}', shell=True)
-                print('Deleted unnecassary files in SD-card map')
-    else:
-        print("Don't know what you running this on?!")
-    print("Converter is done.\nThe RAW files can be loaded into the SD-card\n")
+    Each byte holds two pixels: the left one in the high nibble.
+    """
+    if rotate:
+        # The frame hangs turned ``rotate`` degrees clockwise, so turn the
+        # picture the same amount counter-clockwise (Image.rotate turns CCW).
+        indexed = indexed.rotate(rotate, expand=True)
+    if indexed.size != (DISPLAY_WIDTH, DISPLAY_HEIGHT):
+        raise ValueError(f"expected {DISPLAY_WIDTH}x{DISPLAY_HEIGHT}, got {indexed.size}")
+
+    pixels = indexed.tobytes()
+    if max(pixels) >= len(PALETTE):
+        raise ValueError("image contains colours outside the display palette")
+    return bytes((hi << 4) | lo for hi, lo in zip(pixels[0::2], pixels[1::2]))
 
 
-if __name__ == '__main__':
-    init()
-    Pillow()
-    FloydSteinberg(png_path_undithered, png_path)
-    Converter(converter_path, final_path, png_path)
+def convert_file(src: Path, out_dir: Path, preview_dir: Path | None, *, mode: str,
+                 background: tuple[int, int, int], rotate: int,
+                 use_dither: bool) -> Path:
+    """Convert one picture; returns the path of the written .RAW file."""
+    with Image.open(src) as img:
+        fitted = fit_to_display(img, mode, background, rotate)
+    indexed = dither(fitted, use_dither)
+
+    if preview_dir is not None:
+        (preview_dir / "undithered").mkdir(parents=True, exist_ok=True)
+        fitted.save(preview_dir / "undithered" / f"{src.stem}.png")
+        indexed.convert("RGB").save(preview_dir / f"{src.stem}.png")
+
+    raw_path = out_dir / f"{src.stem}.RAW"
+    raw_path.write_bytes(to_raw(indexed, rotate))
+    return raw_path
+
+
+def find_pictures(input_dir: Path) -> list[Path]:
+    return sorted(p for p in input_dir.iterdir()
+                  if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Convert pictures to .RAW files for the Waveshare 5.65\" 7-colour e-paper.")
+    parser.add_argument("-i", "--input", type=Path, default=BASE_DIR / "input",
+                        help="folder with the pictures to convert (default: ./input)")
+    parser.add_argument("-o", "--output", type=Path, default=BASE_DIR / "sdcard",
+                        help="folder for the .RAW files (default: ./sdcard)")
+    parser.add_argument("-p", "--preview", type=Path, default=BASE_DIR / "png",
+                        help="folder for the PNG previews (default: ./png)")
+    parser.add_argument("--no-preview", action="store_true",
+                        help="do not write PNG previews")
+    parser.add_argument("--mode", choices=("fit", "fill"), default="fit",
+                        help="fit: whole picture with borders (default); "
+                             "fill: fill the screen and crop the edges")
+    parser.add_argument("--background", default="white",
+                        help="border colour for --mode fit, e.g. white, black or #ff8800")
+    parser.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=0,
+                        help="degrees the frame is turned clockwise; "
+                             "90 or 270 for a portrait frame (default: 0)")
+    parser.add_argument("--no-dither", action="store_true",
+                        help="map to the nearest colour without dithering")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+
+    try:
+        background = ImageColor.getrgb(args.background)[:3]
+    except ValueError:
+        print(f"Unknown colour: {args.background}", file=sys.stderr)
+        return 2
+
+    if not args.input.is_dir():
+        print(f"Input folder not found: {args.input}", file=sys.stderr)
+        return 2
+    pictures = find_pictures(args.input)
+    if not pictures:
+        exts = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+        print(f"No pictures found in {args.input} (supported: {exts})", file=sys.stderr)
+        return 1
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    preview_dir = None if args.no_preview else args.preview
+
+    progress = tqdm(pictures, unit=" images", colour="#800000") if tqdm else pictures
+    failed = []
+    for src in progress:
+        try:
+            convert_file(src, args.output, preview_dir, mode=args.mode,
+                         background=background, rotate=args.rotate,
+                         use_dither=not args.no_dither)
+        except Exception as exc:  # keep going with the other pictures
+            failed.append(src.name)
+            print(f"\nCould not convert {src.name}: {exc}", file=sys.stderr)
+        if tqdm is None:
+            print(f"Converted {src.name}")
+
+    done = len(pictures) - len(failed)
+    print(f"\n{done} of {len(pictures)} pictures converted to .RAW in {args.output}")
+    if done:
+        print("Copy the .RAW files to the SD card.")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
