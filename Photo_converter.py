@@ -39,7 +39,9 @@ SOFTWARE.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageColor, ImageOps
@@ -69,6 +71,10 @@ SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif"
 
 BASE_DIR = Path(__file__).resolve().parent
 
+# Current umask (it can only be read by setting it).
+_UMASK = os.umask(0)
+os.umask(_UMASK)
+
 
 def _palette_image() -> Image.Image:
     """A 'P' mode image holding the display palette, for Image.quantize."""
@@ -87,17 +93,22 @@ def fit_to_display(img: Image.Image, mode: str, background: tuple[int, int, int]
 
     For ``rotate`` 90 or 270 the frame is portrait, so the canvas is 448 x 600.
     """
-    img = ImageOps.exif_transpose(img)
-    if img.mode != "RGB":
-        # Flatten transparency onto the background colour.
-        rgba = img.convert("RGBA")
-        flat = Image.new("RGB", rgba.size, background)
-        flat.paste(rgba, mask=rgba.getchannel("A"))
-        img = flat
-
     size = (DISPLAY_WIDTH, DISPLAY_HEIGHT)
     if rotate in (90, 270):
         size = (DISPLAY_HEIGHT, DISPLAY_WIDTH)
+
+    # Let JPEG decode at a reduced scale: big camera photos then never need a
+    # full-resolution buffer in memory.
+    img.draft("RGB", (size[0] * 2, size[1] * 2))
+    img = ImageOps.exif_transpose(img)
+
+    if img.mode != "RGB" or "transparency" in img.info:
+        # Shrink first (cheap), then flatten transparency onto the background.
+        rgba = img.convert("RGBA")
+        rgba.thumbnail((size[0] * 2, size[1] * 2), Image.Resampling.LANCZOS)
+        flat = Image.new("RGB", rgba.size, background)
+        flat.paste(rgba, mask=rgba.getchannel("A"))
+        img = flat
 
     if mode == "fill":
         return ImageOps.fit(img, size, Image.Resampling.LANCZOS)
@@ -132,22 +143,59 @@ def to_raw(indexed: Image.Image, rotate: int = 0) -> bytes:
     return bytes((hi << 4) | lo for hi, lo in zip(pixels[0::2], pixels[1::2]))
 
 
-def convert_file(src: Path, out_dir: Path, preview_dir: Path | None, *, mode: str,
-                 background: tuple[int, int, int], rotate: int,
+def _write_atomic(path: Path, write) -> None:
+    """Write to a temporary file next to ``path``, then move it into place.
+
+    A failed write never leaves a half-written file, and an existing symlink
+    at ``path`` is replaced instead of followed.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            write(fh)
+        os.chmod(tmp, 0o666 & ~_UMASK)  # mkstemp creates files as 0600
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def convert_file(src: Path, name: str, out_dir: Path, preview_dir: Path | None, *,
+                 mode: str, background: tuple[int, int, int], rotate: int,
                  use_dither: bool) -> Path:
-    """Convert one picture; returns the path of the written .RAW file."""
+    """Convert one picture to ``out_dir/<name>.RAW``; returns that path.
+
+    The .RAW file is written first; the PNG previews are extras, so a failure
+    there is only reported.
+    """
     with Image.open(src) as img:
         fitted = fit_to_display(img, mode, background, rotate)
     indexed = dither(fitted, use_dither)
 
-    if preview_dir is not None:
-        (preview_dir / "undithered").mkdir(parents=True, exist_ok=True)
-        fitted.save(preview_dir / "undithered" / f"{src.stem}.png")
-        indexed.convert("RGB").save(preview_dir / f"{src.stem}.png")
+    raw_path = out_dir / f"{name}.RAW"
+    raw = to_raw(indexed, rotate)
+    _write_atomic(raw_path, lambda fh: fh.write(raw))
 
-    raw_path = out_dir / f"{src.stem}.RAW"
-    raw_path.write_bytes(to_raw(indexed, rotate))
+    if preview_dir is not None:
+        try:
+            (preview_dir / "undithered").mkdir(parents=True, exist_ok=True)
+            _write_atomic(preview_dir / "undithered" / f"{name}.png",
+                          lambda fh: fitted.save(fh, "PNG"))
+            _write_atomic(preview_dir / f"{name}.png",
+                          lambda fh: indexed.convert("RGB").save(fh, "PNG"))
+        except OSError as exc:
+            print(f"\nWarning: no preview for {src.name}: {exc}", file=sys.stderr)
     return raw_path
+
+
+def output_names(pictures: list[Path]) -> dict[Path, str]:
+    """Output name per picture: the file name without extension, or with the
+    extension added when two pictures share a name (photo.jpg + photo.png)."""
+    stems: dict[str, int] = {}
+    for p in pictures:
+        stems[p.stem.lower()] = stems.get(p.stem.lower(), 0) + 1
+    return {p: p.stem if stems[p.stem.lower()] == 1 else f"{p.stem}_{p.suffix[1:]}"
+            for p in pictures}
 
 
 def find_pictures(input_dir: Path) -> list[Path]:
@@ -197,21 +245,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"No pictures found in {args.input} (supported: {exts})", file=sys.stderr)
         return 1
 
-    args.output.mkdir(parents=True, exist_ok=True)
     preview_dir = None if args.no_preview else args.preview
+    input_dir = args.input.resolve()
+    for label, folder in (("Output", args.output), ("Preview", preview_dir)):
+        if folder is not None and folder.resolve() in (input_dir, input_dir / "undithered"):
+            print(f"{label} folder must differ from the input folder, "
+                  "or your pictures could be overwritten.", file=sys.stderr)
+            return 2
+
+    args.output.mkdir(parents=True, exist_ok=True)
+    names = output_names(pictures)
 
     progress = tqdm(pictures, unit=" images", colour="#800000") if tqdm else pictures
     failed = []
     for src in progress:
         try:
-            convert_file(src, args.output, preview_dir, mode=args.mode,
-                         background=background, rotate=args.rotate,
-                         use_dither=not args.no_dither)
+            raw_path = convert_file(src, names[src], args.output, preview_dir,
+                                    mode=args.mode, background=background,
+                                    rotate=args.rotate, use_dither=not args.no_dither)
         except Exception as exc:  # keep going with the other pictures
             failed.append(src.name)
             print(f"\nCould not convert {src.name}: {exc}", file=sys.stderr)
+            continue
         if tqdm is None:
-            print(f"Converted {src.name}")
+            print(f"Converted {src.name} -> {raw_path.name}")
 
     done = len(pictures) - len(failed)
     print(f"\n{done} of {len(pictures)} pictures converted to .RAW in {args.output}")

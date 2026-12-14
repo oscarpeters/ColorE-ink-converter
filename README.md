@@ -45,6 +45,11 @@ Put your pictures (`.jpg`, `.jpeg`, `.png`, `.bmp`, `.gif`, `.webp`, `.tif`) in 
 python Photo_converter.py
 ```
 The `.RAW` files appear in `sdcard/`.
+A picture `photo.jpg` becomes `photo.RAW`. When two pictures have the same name
+(`photo.jpg` and `photo.png`) they become `photo_jpg.RAW` and `photo_png.RAW`.
+
+> **Upgrading from an older version?** That version named files like `photo.jpg.png.RAW`.
+> Empty `sdcard/` first, so old and new files don't both end up on the SD card.
 
 Options:
 
