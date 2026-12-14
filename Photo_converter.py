@@ -40,8 +40,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import secrets
+import stat
 import sys
-import tempfile
 from pathlib import Path
 
 from PIL import Image, ImageColor, ImageOps
@@ -70,10 +71,6 @@ PALETTE = [
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tif", ".tiff"}
 
 BASE_DIR = Path(__file__).resolve().parent
-
-# Current umask (it can only be read by setting it).
-_UMASK = os.umask(0)
-os.umask(_UMASK)
 
 
 def _palette_image() -> Image.Image:
@@ -143,17 +140,31 @@ def to_raw(indexed: Image.Image, rotate: int = 0) -> bytes:
     return bytes((hi << 4) | lo for hi, lo in zip(pixels[0::2], pixels[1::2]))
 
 
-def _write_atomic(path: Path, write) -> None:
+def _write_atomic(path: Path, write, protected: frozenset[Path] = frozenset()) -> None:
     """Write to a temporary file next to ``path``, then move it into place.
 
     A failed write never leaves a half-written file, and an existing symlink
-    at ``path`` is replaced instead of followed.
+    at ``path`` is replaced instead of followed. ``protected`` holds the
+    resolved paths of the input pictures, which are never overwritten.
     """
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    if path.resolve() in protected:
+        raise ValueError(f"{path} is one of the input pictures; not overwriting it")
+
+    # Keep the permissions of a file that is being replaced; a new file gets
+    # the usual permissions (os.open applies the current umask).
+    try:
+        st = os.lstat(path)
+        mode = stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else 0o666
+    except FileNotFoundError:
+        mode = 0o666
+
+    # Short name, so a long output name can't make it too long.
+    tmp = path.parent / f".tmp-{secrets.token_hex(6)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, mode)
     try:
         with os.fdopen(fd, "wb") as fh:
             write(fh)
-        os.chmod(tmp, 0o666 & ~_UMASK)  # mkstemp creates files as 0600
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)
@@ -162,7 +173,7 @@ def _write_atomic(path: Path, write) -> None:
 
 def convert_file(src: Path, name: str, out_dir: Path, preview_dir: Path | None, *,
                  mode: str, background: tuple[int, int, int], rotate: int,
-                 use_dither: bool) -> Path:
+                 use_dither: bool, protected: frozenset[Path] = frozenset()) -> Path:
     """Convert one picture to ``out_dir/<name>.RAW``; returns that path.
 
     The .RAW file is written first; the PNG previews are extras, so a failure
@@ -174,28 +185,45 @@ def convert_file(src: Path, name: str, out_dir: Path, preview_dir: Path | None, 
 
     raw_path = out_dir / f"{name}.RAW"
     raw = to_raw(indexed, rotate)
-    _write_atomic(raw_path, lambda fh: fh.write(raw))
+    _write_atomic(raw_path, lambda fh: fh.write(raw), protected)
 
     if preview_dir is not None:
         try:
             (preview_dir / "undithered").mkdir(parents=True, exist_ok=True)
             _write_atomic(preview_dir / "undithered" / f"{name}.png",
-                          lambda fh: fitted.save(fh, "PNG"))
+                          lambda fh: fitted.save(fh, "PNG"), protected)
             _write_atomic(preview_dir / f"{name}.png",
-                          lambda fh: indexed.convert("RGB").save(fh, "PNG"))
-        except OSError as exc:
+                          lambda fh: indexed.convert("RGB").save(fh, "PNG"), protected)
+        except Exception as exc:  # previews are extras: the .RAW is already written
             print(f"\nWarning: no preview for {src.name}: {exc}", file=sys.stderr)
     return raw_path
 
 
 def output_names(pictures: list[Path]) -> dict[Path, str]:
-    """Output name per picture: the file name without extension, or with the
-    extension added when two pictures share a name (photo.jpg + photo.png)."""
-    stems: dict[str, int] = {}
+    """A unique output name per picture.
+
+    Normally the file name without extension. When pictures share a name
+    (photo.jpg + photo.png) the extension is added (photo_jpg, photo_png),
+    and a number if that is still taken. Names are compared ignoring case,
+    because Windows and macOS file systems do.
+    """
+    counts: dict[str, int] = {}
     for p in pictures:
-        stems[p.stem.lower()] = stems.get(p.stem.lower(), 0) + 1
-    return {p: p.stem if stems[p.stem.lower()] == 1 else f"{p.stem}_{p.suffix[1:]}"
-            for p in pictures}
+        counts[p.stem.lower()] = counts.get(p.stem.lower(), 0) + 1
+
+    wanted = {p: p.stem if counts[p.stem.lower()] == 1 else f"{p.stem}_{p.suffix[1:]}"
+              for p in pictures}
+    names: dict[Path, str] = {}
+    used: set[str] = set()
+    # Plain names first, so photo_jpg.gif keeps its name before a generated
+    # "photo_jpg" for photo.jpg is given a number.
+    for p in sorted(pictures, key=lambda p: (wanted[p] != p.stem, str(p))):
+        name, n = wanted[p], 2
+        while name.lower() in used:
+            name, n = f"{wanted[p]}_{n}", n + 1
+        used.add(name.lower())
+        names[p] = name
+    return names
 
 
 def find_pictures(input_dir: Path) -> list[Path]:
@@ -247,11 +275,16 @@ def main(argv: list[str] | None = None) -> int:
 
     preview_dir = None if args.no_preview else args.preview
     input_dir = args.input.resolve()
-    for label, folder in (("Output", args.output), ("Preview", preview_dir)):
-        if folder is not None and folder.resolve() in (input_dir, input_dir / "undithered"):
+    targets = [("Output", args.output)]
+    if preview_dir is not None:
+        targets += [("Preview", preview_dir), ("Preview", preview_dir / "undithered")]
+    for label, folder in targets:
+        if folder.resolve() == input_dir:
             print(f"{label} folder must differ from the input folder, "
                   "or your pictures could be overwritten.", file=sys.stderr)
             return 2
+    # Also never overwrite a picture reached through a symlink.
+    protected = frozenset(p.resolve() for p in pictures)
 
     args.output.mkdir(parents=True, exist_ok=True)
     names = output_names(pictures)
@@ -262,7 +295,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             raw_path = convert_file(src, names[src], args.output, preview_dir,
                                     mode=args.mode, background=background,
-                                    rotate=args.rotate, use_dither=not args.no_dither)
+                                    rotate=args.rotate, use_dither=not args.no_dither,
+                                    protected=protected)
         except Exception as exc:  # keep going with the other pictures
             failed.append(src.name)
             print(f"\nCould not convert {src.name}: {exc}", file=sys.stderr)
